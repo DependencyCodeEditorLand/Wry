@@ -222,4 +222,4 @@ dom_query = { version = "0.30.0", default-features = false }
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ["cfg(linux)", "cfg(gtk)"]
+check-cfg = ["cfg(linux)", "cfg(gtk)", "cfg(macos_12_unavailable)"]
