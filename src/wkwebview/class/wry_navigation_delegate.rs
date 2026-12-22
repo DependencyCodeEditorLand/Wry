@@ -5,7 +5,10 @@
 use std::sync::{Arc, Mutex};
 
 use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained, runtime::NSObject};
-use objc2_foundation::{MainThreadMarker, NSObjectProtocol};
+use objc2_foundation::{
+  MainThreadMarker, NSObjectProtocol, NSString, NSURLAuthenticationChallenge,
+  NSURLAuthenticationMethodServerTrust, NSURLCredential, NSURLSessionAuthChallengeDisposition,
+};
 use objc2_web_kit::{
   WKDownload, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
   WKNavigationResponse, WKNavigationResponsePolicy,
@@ -100,6 +103,49 @@ define_class!(
     #[unsafe(method(webViewWebContentProcessDidTerminate:))]
     fn web_content_process_did_terminate(&self, webview: &WKWebView) {
       web_content_process_did_terminate(self, webview);
+    }
+
+    // Accept the self-signed loopback certificate of Land's HTTPS dev server.
+    // The Rest watch server is bound to 127.0.0.1 and its certificate is
+    // staged in the working tree; WKWebView rejects an untrusted certificate
+    // without this challenge handler, so the workbench would not load over
+    // https://. Only loopback hosts are accepted.
+    #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+    fn did_receive_authentication_challenge(
+      &self,
+      _webview: &WKWebView,
+      challenge: &NSURLAuthenticationChallenge,
+      completion_handler: &block2::DynBlock<
+        dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
+      >,
+    ) {
+      let space = challenge.protectionSpace();
+      let host = space.host();
+      let loopback = host.isEqualToString(&NSString::from_str("127.0.0.1"))
+        || host.isEqualToString(&NSString::from_str("localhost"))
+        || host.isEqualToString(&NSString::from_str("::1"));
+      let server_trust = space
+        .authenticationMethod()
+        .isEqualToString(unsafe { NSURLAuthenticationMethodServerTrust });
+      if loopback && server_trust {
+        let trust: *mut std::ffi::c_void = unsafe { msg_send![&*space, serverTrust] };
+        if !trust.is_null() {
+          let credential: *mut NSURLCredential = unsafe {
+            msg_send![objc2::class!(NSURLCredential), credentialForTrust: trust]
+          };
+          if !credential.is_null() {
+            (*completion_handler).call((
+              NSURLSessionAuthChallengeDisposition::UseCredential,
+              credential,
+            ));
+            return;
+          }
+        }
+      }
+      (*completion_handler).call((
+        NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+        std::ptr::null_mut(),
+      ));
     }
   }
 );

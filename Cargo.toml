@@ -156,6 +156,10 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSURLResponse",
   "NSError",
   "NSURLError",
+  "NSURLAuthenticationChallenge",
+  "NSURLCredential",
+  "NSURLProtectionSpace",
+  "NSURLSession",
 ] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
