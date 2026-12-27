@@ -143,8 +143,25 @@ impl InnerWebView {
 
     let env = if let Some(env) = &pl_attrs.environment {
       env.clone()
+    } else if let Some(env) = attributes
+      .context
+      .as_deref()
+      .and_then(|context| context.cached_environment())
+    {
+      // Land: reuse the environment created for this WebContext's first
+      // webview. Tauri keys a WebContext by data directory, so every window
+      // that shares one (main, auxiliary, extension panels) would otherwise
+      // call CreateCoreWebView2EnvironmentWithOptions again and re-enter
+      // `wait_with_pump` during window creation. Reusing the environment also
+      // guarantees the first window's browser switches (CDP port, dev cert
+      // bypass, background-throttling switches) apply to every sibling.
+      env
     } else {
-      Self::create_environment(&attributes, pl_attrs.clone())?
+      let env = Self::create_environment(&attributes, pl_attrs.clone())?;
+      if let Some(context) = attributes.context.as_deref() {
+        context.cache_environment(env.clone());
+      }
+      env
     };
     let controller = Self::create_controller(
       hwnd,
@@ -339,7 +356,7 @@ impl InnerWebView {
       .map(HSTRING::from);
 
     // additional browser args
-    let additional_browser_args = pl_attrs.additional_browser_args.unwrap_or_else(|| {
+    let mut additional_browser_args = pl_attrs.additional_browser_args.unwrap_or_else(|| {
       // remove "mini menu" - See https://github.com/tauri-apps/wry/issues/535
       // and "smart screen" - See https://github.com/tauri-apps/tauri/issues/1345
       let default_args = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
@@ -368,6 +385,23 @@ impl InnerWebView {
 
       arguments
     });
+
+    // Land: Chromium has no counterpart to WKWebView's inactive scheduling
+    // policy, so map `BackgroundThrottlingPolicy::Disabled` onto the browser
+    // switches that govern renderer and timer throttling. Without them a
+    // minimized, occluded or hidden-to-tray workbench has its timers clamped
+    // to roughly 1 Hz and its renderer deprioritised, stalling JS-driven
+    // background work (task polling, terminal/extension-host timers, LSP
+    // scheduling). Appended after any caller-supplied args because those
+    // replace Wry's defaults. `Throttle`/`Suspend` keep the WebView2 defaults.
+    if matches!(
+      attributes.background_throttling.as_ref(),
+      Some(crate::BackgroundThrottlingPolicy::Disabled)
+    ) {
+      additional_browser_args.push_str(
+        " --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding",
+      );
+    }
 
     let (tx, rx) = mpsc::channel();
     let options = CoreWebView2EnvironmentOptions::default();
@@ -698,6 +732,10 @@ impl InnerWebView {
 
       if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
         settings4.SetIsGeneralAutofillEnabled(attributes.general_autofill_enabled)?;
+        // Land: the workbench and extension webviews are application
+        // surfaces, not a browser. WebView2's password autosave prompt is
+        // browser chrome that would otherwise appear over extension forms.
+        settings4.SetIsPasswordAutosaveEnabled(false)?;
       }
 
       if let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>() {
@@ -1198,13 +1236,15 @@ impl InnerWebView {
         headers.MoveNext(&mut has_current)?;
       }
 
-      // Get the body if available
+      // Get the body if available. Land: read in 64 KiB chunks with the
+      // `IStream` cast hoisted out of the loop; the upstream 1 KiB buffer did
+      // one COM round-trip per kilobyte for every custom-protocol POST body.
       let mut body_sent = Vec::new();
       if let Ok(content) = webview_request.Content() {
-        let mut buffer: [u8; 1024] = [0; 1024];
+        let content: IStream = content.cast()?;
+        let mut buffer = vec![0u8; 64 * 1024];
         loop {
           let mut cb_read = 0;
-          let content: IStream = content.cast()?;
           content
             .Read(
               buffer.as_mut_ptr() as *mut _,
@@ -1299,17 +1339,30 @@ impl InnerWebView {
 
       let _res = PostMessageW(Some(hwnd), *EXEC_MSG_ID, WPARAM(raw as _), LPARAM(0));
 
-      #[cfg(any(debug_assertions, feature = "tracing"))]
-      if let Err(err) = _res {
-        let msg = format!(
-          "PostMessage failed ; is the messages queue full? Error code {} - {}",
-          err.code(),
-          err.message()
-        );
-        #[cfg(feature = "tracing")]
-        tracing::error!("{msg}");
-        #[cfg(debug_assertions)]
-        eprintln!("{msg}");
+      if let Err(_err) = _res {
+        // The message was not queued, so `EXEC_MSG_ID` will never run and
+        // reclaim the boxed closure; drop it here instead of leaking it.
+        drop(Box::from_raw(raw));
+
+        #[cfg(any(debug_assertions, feature = "tracing"))]
+        {
+          let msg = format!(
+            "PostMessage failed ; is the messages queue full? Error code {} - {}",
+            _err.code(),
+            _err.message()
+          );
+          #[cfg(feature = "tracing")]
+          tracing::error!("{msg}");
+          #[cfg(debug_assertions)]
+          {
+            // Best-effort: logging a failed wakeup must not abort the host on
+            // a closed stderr pipe.
+            let _ = ::std::io::Write::write_fmt(
+              &mut ::std::io::stderr(),
+              ::std::format_args!("{msg}\n"),
+            );
+          }
+        }
       }
     }
   }

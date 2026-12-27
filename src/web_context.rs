@@ -64,6 +64,29 @@ impl WebContext {
     self.data_directory.as_deref()
   }
 
+  /// Land: the WebView2 environment created for the first webview in this
+  /// context, if any. All webviews that share a `WebContext` share one data
+  /// directory, so they can and should share one `ICoreWebView2Environment`
+  /// (WebView2 requires identical environment options for the same user data
+  /// folder anyway). Caching it avoids re-running environment creation and
+  /// its nested message pump for every auxiliary window and extension panel.
+  #[cfg(windows)]
+  pub(crate) fn cached_environment(
+    &self,
+  ) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment> {
+    self.os.environment.borrow().clone()
+  }
+
+  /// Land: remember the environment created for this context so sibling
+  /// webviews reuse it. See [`WebContext::cached_environment`].
+  #[cfg(windows)]
+  pub(crate) fn cache_environment(
+    &self,
+    environment: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+  ) {
+    *self.os.environment.borrow_mut() = Some(environment);
+  }
+
   #[cfg(any(
     target_os = "linux",
     target_os = "dragonfly",
@@ -99,14 +122,42 @@ impl Default for WebContext {
   }
 }
 
-#[cfg(not(gtk))]
+#[cfg(all(not(gtk), not(windows)))]
 #[derive(Debug)]
 pub(crate) struct WebContextImpl;
 
-#[cfg(not(gtk))]
+#[cfg(all(not(gtk), not(windows)))]
 impl WebContextImpl {
   fn new(_: Option<&Path>) -> Self {
     Self
+  }
+
+  fn set_allows_automation(&mut self, _flag: bool) {}
+}
+
+// Land: on Windows the context owns the shared WebView2 environment so that
+// sibling webviews do not each call `CreateCoreWebView2EnvironmentWithOptions`.
+#[cfg(windows)]
+pub(crate) struct WebContextImpl {
+  pub(crate) environment:
+    std::cell::RefCell<Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>>,
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for WebContextImpl {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("WebContextImpl")
+      .field("environment_cached", &self.environment.borrow().is_some())
+      .finish()
+  }
+}
+
+#[cfg(windows)]
+impl WebContextImpl {
+  fn new(_: Option<&Path>) -> Self {
+    Self {
+      environment: std::cell::RefCell::new(None),
+    }
   }
 
   fn set_allows_automation(&mut self, _flag: bool) {}
