@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 mod drag_drop;
+mod policy;
 mod util;
 
 use std::{
@@ -386,21 +387,13 @@ impl InnerWebView {
       arguments
     });
 
-    // Land: Chromium has no counterpart to WKWebView's inactive scheduling
-    // policy, so map `BackgroundThrottlingPolicy::Disabled` onto the browser
-    // switches that govern renderer and timer throttling. Without them a
-    // minimized, occluded or hidden-to-tray workbench has its timers clamped
-    // to roughly 1 Hz and its renderer deprioritised, stalling JS-driven
-    // background work (task polling, terminal/extension-host timers, LSP
-    // scheduling). Appended after any caller-supplied args because those
-    // replace Wry's defaults. `Throttle`/`Suspend` keep the WebView2 defaults.
-    if matches!(
-      attributes.background_throttling.as_ref(),
-      Some(crate::BackgroundThrottlingPolicy::Disabled)
-    ) {
-      additional_browser_args.push_str(
-        " --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding",
-      );
+    // Land: map the inactive-scheduling policy onto Chromium's browser switches
+    // (see `webview2/policy.rs`). Appended after any caller-supplied args because
+    // those replace Wry's defaults.
+    if let Some(switches) =
+      policy::background_throttling_switches(attributes.background_throttling.as_ref())
+    {
+      additional_browser_args.push_str(switches);
     }
 
     let (tx, rx) = mpsc::channel();
@@ -1236,13 +1229,12 @@ impl InnerWebView {
         headers.MoveNext(&mut has_current)?;
       }
 
-      // Get the body if available. Land: read in 64 KiB chunks with the
-      // `IStream` cast hoisted out of the loop; the upstream 1 KiB buffer did
-      // one COM round-trip per kilobyte for every custom-protocol POST body.
+      // Get the body if available. Land: read in `CUSTOM_PROTOCOL_BODY_CHUNK_SIZE`
+      // chunks with the `IStream` cast hoisted out of the loop (see `webview2/policy.rs`).
       let mut body_sent = Vec::new();
       if let Ok(content) = webview_request.Content() {
         let content: IStream = content.cast()?;
-        let mut buffer = vec![0u8; 64 * 1024];
+        let mut buffer = vec![0u8; policy::CUSTOM_PROTOCOL_BODY_CHUNK_SIZE];
         loop {
           let mut cb_read = 0;
           content
@@ -1354,14 +1346,9 @@ impl InnerWebView {
           #[cfg(feature = "tracing")]
           tracing::error!("{msg}");
           #[cfg(debug_assertions)]
-          {
-            // Best-effort: logging a failed wakeup must not abort the host on
-            // a closed stderr pipe.
-            let _ = ::std::io::Write::write_fmt(
-              &mut ::std::io::stderr(),
-              ::std::format_args!("{msg}\n"),
-            );
-          }
+          // Best-effort: logging a failed wakeup must not abort the host on
+          // a closed stderr pipe.
+          crate::util::best_effort_stderr(format_args!("{msg}\n"));
         }
       }
     }

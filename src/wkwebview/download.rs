@@ -110,10 +110,9 @@ pub(crate) fn download_did_fail(
     #[cfg(debug_assertions)]
     {
       let description = error.localizedDescription().to_string();
-      let _ = ::std::io::Write::write_fmt(
-        &mut ::std::io::stderr(),
-        ::std::format_args!("Download failed with error: {description}\n"),
-      );
+      crate::util::best_effort_stderr(format_args!(
+        "Download failed with error: {description}\n"
+      ));
     }
 
     let original_request = download.originalRequest().unwrap();
