@@ -350,7 +350,10 @@ mod error;
 mod inject_initialization_scripts;
 mod permissions;
 mod proxy;
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+// Land: `util` is compiled on every target so the shared
+// `util::best_effort_stderr` helper is available to the Windows WebView2
+// wakeup path as well as the macOS/iOS download path. Platform-specific
+// items inside the module (`Counter`) stay cfg-gated.
 mod util;
 mod web_context;
 
