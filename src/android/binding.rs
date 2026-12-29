@@ -449,9 +449,6 @@ pub unsafe fn ipc(
       #[cfg(feature = "tracing")]
       let _span = tracing::info_span!(parent: None, "wry::ipc::handle").entered();
 
-      let url = url.to_string_lossy().to_string();
-      let body = body.to_string_lossy().to_string();
-      let webview_id = webview_id.to_string_lossy().to_string();
       if let Some(ipc) = IPC.lock().unwrap().get(&webview_id) {
         match Request::builder().uri(url).body(body) {
           Ok(request) => (ipc.handler)(request),

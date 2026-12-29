@@ -11,7 +11,7 @@ use crossbeam_channel::*;
 
 use http::{Request, Response as HttpResponse};
 use jni::{
-  Env,
+  Env, JValue,
   errors::Result as JniResult,
   jni_sig, jni_str,
   objects::{Global, JClass, JObject},
@@ -561,7 +561,7 @@ pub fn find_class<'a>(
       activity,
       jni_str!("getAppClass"),
       jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
-      &[(&class_name).into()],
+      &[JValue::Object(&class_name)],
     )?
     .l()?;
   Ok(env.cast_local::<JClass>(my_class)?)
