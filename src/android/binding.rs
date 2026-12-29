@@ -6,10 +6,11 @@ use http::{
   Request,
   header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue},
 };
-use jni::errors::Result as JniResult;
 pub use jni::{
-  self, JNIEnv,
-  objects::{GlobalRef, JClass, JMap, JObject, JString},
+  self, Env, EnvUnowned, JValue, Outcome,
+  errors::{Error as JniError, Result as JniResult},
+  jni_sig, jni_str,
+  objects::{Global, JClass, JMap, JObject, JString, Reference},
   sys::{jboolean, jint, jobject, jstring},
 };
 pub use ndk;
@@ -106,13 +107,13 @@ macro_rules! android_binding {
 }
 
 fn handle_request(
-  env: &mut JNIEnv,
-  webview_id: JString,
-  request: JObject,
+  env: &mut Env<'_>,
+  webview_id: JString<'_>,
+  request: JObject<'_>,
   is_document_start_script_enabled: jboolean,
 ) -> JniResult<jobject> {
-  let webview_id = env.get_string(&webview_id)?;
-  let webview_id = webview_id.to_str().unwrap_or_default();
+  let webview_id = webview_id.try_to_string(env)?;
+  let webview_id = webview_id.as_str();
 
   let Some(handler) = REQUEST_HANDLER
     .lock()
@@ -131,13 +132,13 @@ fn handle_request(
   let mut request_builder = Request::builder();
 
   let uri = env
-    .call_method(&request, "getUrl", "()Landroid/net/Uri;", &[])?
+    .call_method(&request, jni_str!("getUrl"), jni_sig!("()Landroid/net/Uri;"), &[])?
     .l()?;
-  let url: JString = env
-    .call_method(&uri, "toString", "()Ljava/lang/String;", &[])?
-    .l()?
-    .into();
-  let url = env.get_string(&url)?.to_string_lossy().to_string();
+  let url = env
+    .call_method(&uri, jni_str!("toString"), jni_sig!("()Ljava/lang/String;"), &[])?
+    .l()?;
+  let url: JString = unsafe { JString::from_raw(env, url.into_raw()) };
+  let url = url.try_to_string(env)?;
 
   #[cfg(feature = "tracing")]
   span.record("uri", &url);
@@ -145,30 +146,32 @@ fn handle_request(
   request_builder = request_builder.uri(&url);
 
   let method = env
-    .call_method(&request, "getMethod", "()Ljava/lang/String;", &[])?
-    .l()
-    .map(JString::from)?;
-  request_builder = request_builder.method(
-    env
-      .get_string(&method)?
-      .to_string_lossy()
-      .to_string()
-      .as_str(),
-  );
+    .call_method(&request, jni_str!("getMethod"), jni_sig!("()Ljava/lang/String;"), &[])?
+    .l()?;
+  let method: JString = unsafe { JString::from_raw(env, method.into_raw()) };
+  let method = method.try_to_string(env)?;
+  request_builder = request_builder.method(method.as_str());
 
   let request_headers = env
-    .call_method(request, "getRequestHeaders", "()Ljava/util/Map;", &[])?
+    .call_method(
+      request,
+      jni_str!("getRequestHeaders"),
+      jni_sig!("()Ljava/util/Map;"),
+      &[],
+    )?
     .l()?;
-  let request_headers = JMap::from_env(env, &request_headers)?;
+  let request_headers = env.cast_local::<JMap>(request_headers)?;
   let mut iter = request_headers.iter(env)?;
-  while let Some((header, value)) = iter.next(env)? {
-    let header = JString::from(header);
-    let value = JString::from(value);
-    let header = env.get_string(&header)?;
-    let value = env.get_string(&value)?;
+  while let Some(entry) = iter.next(env)? {
+    let header = entry.key(env)?;
+    let value = entry.value(env)?;
+    let header: JString = unsafe { JString::from_raw(env, header.into_raw()) };
+    let value: JString = unsafe { JString::from_raw(env, value.into_raw()) };
+    let header = header.try_to_string(env)?;
+    let value = value.try_to_string(env)?;
     if let (Ok(header), Ok(value)) = (
-      HeaderName::from_bytes(header.to_bytes()),
-      HeaderValue::from_bytes(value.to_bytes()),
+      HeaderName::from_bytes(header.as_bytes()),
+      HeaderValue::from_bytes(value.as_bytes()),
     ) {
       request_builder = request_builder.header(header, value);
     }
@@ -189,7 +192,7 @@ fn handle_request(
     handler(
       webview_id,
       final_request,
-      is_document_start_script_enabled != 0,
+      is_document_start_script_enabled,
     )
   };
   let Some(response) = response else {
@@ -238,9 +241,9 @@ fn handle_request(
   };
 
   let headers = response.headers();
-  let obj = env.new_object("java/util/HashMap", "()V", &[])?;
+  let obj = env.new_object(jni_str!("java/util/HashMap"), jni_sig!("()V"), &[])?;
   let response_headers = {
-    let headers_map = JMap::from_env(env, &obj)?;
+    let headers_map = env.cast_local::<JMap>(obj)?;
     for (name, value) in headers.iter() {
       // WebResourceResponse will automatically generate Content-Type and
       // Content-Length headers so we should skip them to avoid duplication.
@@ -249,69 +252,88 @@ fn handle_request(
       }
       let key = env.new_string(name)?;
       let value = env.new_string(value.to_str().unwrap_or_default())?;
-      headers_map.put(env, &key, &value)?;
+      let key_obj: &JObject = key.as_ref();
+      let value_obj: &JObject = value.as_ref();
+      headers_map.put(env, key_obj, value_obj)?;
     }
     headers_map
   };
 
   let bytes = response.body();
 
-  let byte_array_input_stream = env.find_class("java/io/ByteArrayInputStream")?;
+  let byte_array_input_stream = env.find_class(jni_str!("java/io/ByteArrayInputStream"))?;
   let byte_array = env.byte_array_from_slice(bytes)?;
-  let stream = env.new_object(byte_array_input_stream, "([B)V", &[(&byte_array).into()])?;
+  let stream = env.new_object(
+    byte_array_input_stream,
+    jni_sig!("([B)V"),
+    &[JValue::Object(&byte_array)],
+  )?;
 
   let reason_phrase = env.new_string(reason_phrase)?;
 
-  let web_resource_response_class = env.find_class("android/webkit/WebResourceResponse")?;
+  let web_resource_response_class =
+    env.find_class(jni_str!("android/webkit/WebResourceResponse"))?;
   let web_resource_response = env.new_object(
         web_resource_response_class,
-        "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/util/Map;Ljava/io/InputStream;)V",
-        &[(&mime_type).into(), (&encoding).into(), status_code.into(), (&reason_phrase).into(), (&response_headers).into(), (&stream).into()],
+        jni_sig!("(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/util/Map;Ljava/io/InputStream;)V"),
+        &[
+          JValue::Object(&mime_type),
+          JValue::Object(&encoding),
+          JValue::from(status_code),
+          JValue::Object(&reason_phrase),
+          JValue::Object(&response_headers),
+          JValue::Object(&stream),
+        ],
       )?;
 
   Ok(*web_resource_response)
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onFirstActivityCreateWry(env: JNIEnv, _: JClass) {
-  unsafe {
-    let mut main_pipe = MainPipe { env };
+pub unsafe fn onFirstActivityCreateWry(env: &mut Env<'_>, _: JClass) -> JniResult<()> {
+  let mut main_pipe = MainPipe { env };
 
-    let looper = ThreadLooper::for_thread().unwrap();
+  let looper = ThreadLooper::for_thread().unwrap();
 
-    looper
-      .add_fd_with_callback(MAIN_PIPE[0].as_fd(), FdEvent::INPUT, move |fd, _event| {
-        let mut buf = [0u8];
-        if libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len())
-          == buf.len() as libc::ssize_t
-        {
-          // unregister itself on errors
-          main_pipe.recv().is_ok()
-        } else {
-          // unregister itself
-          false
-        }
-      })
-      .unwrap();
-  }
+  looper
+    .add_fd_with_callback(MAIN_PIPE[0].as_fd(), FdEvent::INPUT, move |fd, _event| {
+      let mut buf = [0u8];
+      if libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len())
+        == buf.len() as libc::ssize_t
+      {
+        // unregister itself on errors
+        main_pipe.recv().is_ok()
+      } else {
+        // unregister itself
+        false
+      }
+    })
+    .unwrap();
+  Ok(())
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onWebviewDestroy(mut env: JNIEnv, _: JClass, activity: JObject, webview_id: JString) {
+pub unsafe fn onWebviewDestroy(
+  env: &mut Env<'_>,
+  _: JClass,
+  activity: JObject,
+  webview_id: JString,
+) -> JniResult<()> {
   let activity_id = env
-    .call_method(&activity, "getId", "()I", &[])
+    .call_method(&activity, jni_str!("getId"), jni_sig!("()I"), &[])
     .unwrap()
     .i()
     .unwrap();
 
-  let webview_id = env
-    .get_string(&webview_id)
-    .unwrap()
-    .to_string_lossy()
-    .to_string();
+  let webview_id = webview_id.try_to_string(env).unwrap();
 
   let is_changing_configurations = env
-    .call_method(&activity, "isChangingConfigurations", "()Z", &[])
+    .call_method(
+      &activity,
+      jni_str!("isChangingConfigurations"),
+      jni_sig!("()Z"),
+      &[],
+    )
     .unwrap()
     .z()
     .unwrap();
@@ -324,70 +346,75 @@ pub unsafe fn onWebviewDestroy(mut env: JNIEnv, _: JClass, activity: JObject, we
       is_changing_configurations,
     },
   );
+  Ok(())
 }
 
 #[allow(non_snake_case)]
 pub unsafe fn handleRequest(
-  mut env: JNIEnv,
+  env: &mut Env<'_>,
   _: JClass,
   webview_id: JString,
   request: JObject,
   is_document_start_script_enabled: jboolean,
-) -> jobject {
+) -> JniResult<jobject> {
   match handle_request(
-    &mut env,
+    env,
     webview_id,
     request,
     is_document_start_script_enabled,
   ) {
-    Ok(response) => response,
+    Ok(response) => Ok(response),
     Err(_e) => {
       #[cfg(feature = "tracing")]
       tracing::warn!("Failed to handle request: {_e}");
-      JObject::null().as_raw()
+      Ok(JObject::null().as_raw())
     }
   }
 }
 
 #[allow(non_snake_case)]
 pub unsafe fn shouldOverride(
-  mut env: JNIEnv,
+  env: &mut Env<'_>,
   _: JClass,
   webview_id: JString,
   url: JString,
-) -> jboolean {
-  match env.get_string(&url) {
+) -> JniResult<jboolean> {
+  match url.try_to_string(env) {
     Ok(url) => {
-      let url = url.to_string_lossy().to_string();
-
-      let Ok(webview_id) = env.get_string(&webview_id) else {
-        return false.into();
+      let Ok(webview_id) = webview_id.try_to_string(env) else {
+        return Ok(false);
       };
-      let webview_id = webview_id.to_str().unwrap_or_default();
 
-      URL_LOADING_OVERRIDE
-        .lock()
-        .unwrap()
-        .get(webview_id)
-        // We negate the result of the function because the logic for the android
-        // client is different from how the navigation_handler is defined.
-        //
-        // https://developer.android.com/reference/android/webkit/WebViewClient#shouldOverrideUrlLoading(android.webkit.WebView,%20android.webkit.WebResourceRequest)
-        .map(|f| !(f.handler)(url))
-        .unwrap_or_default()
+      Ok(
+        URL_LOADING_OVERRIDE
+          .lock()
+          .unwrap()
+          .get(webview_id.as_str())
+          // We negate the result of the function because the logic for the android
+          // client is different from how the navigation_handler is defined.
+          //
+          // https://developer.android.com/reference/android/webkit/WebViewClient#shouldOverrideUrlLoading(android.webkit.WebView,%20android.webkit.WebResourceRequest)
+          .map(|f| !(f.handler)(url))
+          .unwrap_or_default(),
+      )
     }
     Err(_e) => {
       #[cfg(feature = "tracing")]
       tracing::warn!("Failed to parse JString: {_e}");
-      false
+      Ok(false)
     }
   }
-  .into()
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onEval(mut env: JNIEnv, _: JClass, _webview_id: JString, id: jint, result: JString) {
-  match env.get_string(&result) {
+pub unsafe fn onEval(
+  env: &mut Env<'_>,
+  _: JClass,
+  _webview_id: JString,
+  id: jint,
+  result: JString,
+) -> JniResult<()> {
+  match result.try_to_string(env) {
     Ok(result) => {
       if let Some(cb) = EVAL_CALLBACKS
         .get_or_init(Default::default)
@@ -395,7 +422,7 @@ pub unsafe fn onEval(mut env: JNIEnv, _: JClass, _webview_id: JString, id: jint,
         .unwrap()
         .remove(&id)
       {
-        cb(result.into());
+        cb(result);
       }
     }
     Err(_e) => {
@@ -403,13 +430,20 @@ pub unsafe fn onEval(mut env: JNIEnv, _: JClass, _webview_id: JString, id: jint,
       tracing::warn!("Failed to parse JString: {_e}");
     }
   }
+  Ok(())
 }
 
-pub unsafe fn ipc(mut env: JNIEnv, _: JClass, webview_id: JString, url: JString, body: JString) {
+pub unsafe fn ipc(
+  env: &mut Env<'_>,
+  _: JClass,
+  webview_id: JString,
+  url: JString,
+  body: JString,
+) -> JniResult<()> {
   match (
-    env.get_string(&url),
-    env.get_string(&body),
-    env.get_string(&webview_id),
+    url.try_to_string(env),
+    body.try_to_string(env),
+    webview_id.try_to_string(env),
   ) {
     (Ok(url), Ok(body), Ok(webview_id)) => {
       #[cfg(feature = "tracing")]
@@ -433,14 +467,18 @@ pub unsafe fn ipc(mut env: JNIEnv, _: JClass, webview_id: JString, url: JString,
       tracing::warn!("Failed to parse JString: {_e}")
     }
   }
+  Ok(())
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn handleReceivedTitle(mut env: JNIEnv, _: JClass, webview_id: JString, title: JString) {
-  match (env.get_string(&title), env.get_string(&webview_id)) {
+pub unsafe fn handleReceivedTitle(
+  env: &mut Env<'_>,
+  _: JClass,
+  webview_id: JString,
+  title: JString,
+) -> JniResult<()> {
+  match (title.try_to_string(env), webview_id.try_to_string(env)) {
     (Ok(title), Ok(webview_id)) => {
-      let title = title.to_string_lossy().to_string();
-      let webview_id = webview_id.to_string_lossy().to_string();
       if let Some(title_handler) = TITLE_CHANGE_HANDLER.lock().unwrap().get(&webview_id) {
         (title_handler.handler)(title)
       }
@@ -450,44 +488,59 @@ pub unsafe fn handleReceivedTitle(mut env: JNIEnv, _: JClass, webview_id: JStrin
       tracing::warn!("Failed to parse JString: {_e}")
     }
   }
+  Ok(())
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn assetLoaderDomain(env: JNIEnv, _: JClass, webview_id: JString) -> jstring {
-  fn asset_loader_domain_inner(mut env: JNIEnv, webview_id: JString) -> Option<jstring> {
-    let webview_id = env.get_string(&webview_id).ok()?;
-    let webview_id = webview_id.to_str().ok()?;
+pub unsafe fn assetLoaderDomain(
+  env: &mut Env<'_>,
+  _: JClass,
+  webview_id: JString,
+) -> JniResult<jstring> {
+  fn asset_loader_domain_inner(env: &mut Env<'_>, webview_id: JString) -> Option<jstring> {
+    let webview_id = webview_id.try_to_string(env).ok()?;
     let asset_loader_domain = ASSET_LOADER_DOMAIN.lock().unwrap();
-    let domain = asset_loader_domain.get(webview_id)?;
+    let domain = asset_loader_domain.get(&webview_id)?;
     Some(env.new_string(domain).unwrap().as_raw())
   }
-  asset_loader_domain_inner(env, webview_id).unwrap_or_else(|| (*JObject::null()).into())
+  Ok(asset_loader_domain_inner(env, webview_id).unwrap_or_else(|| JObject::null().as_raw()))
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn customProtocolHosts(mut env: JNIEnv, _: JClass, webview_id: JString) -> jobject {
-  fn custom_protocol_hosts_inner(env: &mut JNIEnv, webview_id: JString) -> Option<jobject> {
-    let webview_id: String = env.get_string(&webview_id).ok()?.into();
+pub unsafe fn customProtocolHosts(
+  env: &mut Env<'_>,
+  _: JClass,
+  webview_id: JString,
+) -> JniResult<jobject> {
+  fn custom_protocol_hosts_inner(env: &mut Env<'_>, webview_id: JString) -> Option<jobject> {
+    let webview_id = webview_id.try_to_string(env).ok()?;
     let custom_protocol_hosts = CUSTOM_PROTOCOL_HOSTS.lock().unwrap();
     let hosts = custom_protocol_hosts.get(&webview_id)?;
     let array = env
-      .new_object_array(hosts.len() as jint, "java/lang/String", JObject::null())
+      .new_object_array(
+        hosts.len() as jint,
+        jni_str!("java/lang/String"),
+        JObject::null(),
+      )
       .ok()?;
     for (i, host) in hosts.iter().enumerate() {
       let host = env.new_string(host).ok()?;
-      env.set_object_array_element(&array, i as jint, host).ok()?;
+      env.set_object_array_element(&array, i, host).ok()?;
     }
     Some(array.as_raw())
   }
-  custom_protocol_hosts_inner(&mut env, webview_id).unwrap_or_else(|| JObject::null().as_raw())
+  Ok(custom_protocol_hosts_inner(env, webview_id).unwrap_or_else(|| JObject::null().as_raw()))
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onPageLoading(mut env: JNIEnv, _: JClass, webview_id: JString, url: JString) {
-  match (env.get_string(&url), env.get_string(&webview_id)) {
+pub unsafe fn onPageLoading(
+  env: &mut Env<'_>,
+  _: JClass,
+  webview_id: JString,
+  url: JString,
+) -> JniResult<()> {
+  match (url.try_to_string(env), webview_id.try_to_string(env)) {
     (Ok(url), Ok(webview_id)) => {
-      let url = url.to_string_lossy().to_string();
-      let webview_id = webview_id.to_string_lossy().to_string();
       if let Some(on_load) = ON_LOAD_HANDLER.lock().unwrap().get(&webview_id) {
         (on_load.handler)(PageLoadEvent::Started, url)
       }
@@ -497,14 +550,18 @@ pub unsafe fn onPageLoading(mut env: JNIEnv, _: JClass, webview_id: JString, url
       tracing::warn!("Failed to parse JString: {_e}")
     }
   }
+  Ok(())
 }
 
 #[allow(non_snake_case)]
-pub unsafe fn onPageLoaded(mut env: JNIEnv, _: JClass, webview_id: JString, url: JString) {
-  match (env.get_string(&url), env.get_string(&webview_id)) {
+pub unsafe fn onPageLoaded(
+  env: &mut Env<'_>,
+  _: JClass,
+  webview_id: JString,
+  url: JString,
+) -> JniResult<()> {
+  match (url.try_to_string(env), webview_id.try_to_string(env)) {
     (Ok(url), Ok(webview_id)) => {
-      let url = url.to_string_lossy().to_string();
-      let webview_id = webview_id.to_string_lossy().to_string();
       if let Some(on_load) = ON_LOAD_HANDLER.lock().unwrap().get(&webview_id) {
         (on_load.handler)(PageLoadEvent::Finished, url)
       }
@@ -514,6 +571,7 @@ pub unsafe fn onPageLoaded(mut env: JNIEnv, _: JClass, webview_id: JString, url:
       tracing::warn!("Failed to parse JString: {_e}")
     }
   }
+  Ok(())
 }
 
 const ANDROID_PERMISSION_REQUEST_DEFAULT: jint = 0;
@@ -523,26 +581,25 @@ const ANDROID_PERMISSION_REQUEST_DENY: jint = 2;
 /// Returns `ANDROID_PERMISSION_REQUEST_DEFAULT | ANDROID_PERMISSION_REQUEST_ALLOW | ANDROID_PERMISSION_REQUEST_DENY`
 #[allow(non_snake_case)]
 pub unsafe fn onPermissionRequestNative(
-  mut env: JNIEnv,
+  env: &mut Env<'_>,
   _: JClass,
   webview_id: JString,
   resource: JString,
-) -> jint {
-  let Ok(webview_id) = env.get_string(&webview_id) else {
-    return ANDROID_PERMISSION_REQUEST_DEFAULT;
+) -> JniResult<jint> {
+  let Ok(webview_id) = webview_id.try_to_string(env) else {
+    return Ok(ANDROID_PERMISSION_REQUEST_DEFAULT);
   };
-  let webview_id = webview_id.to_str().ok().unwrap_or_default();
   let permission_handlers = PERMISSION_HANDLER.lock().unwrap();
-  let Some(handler) = permission_handlers.get(webview_id) else {
-    return ANDROID_PERMISSION_REQUEST_DEFAULT;
+  let Some(handler) = permission_handlers.get(webview_id.as_str()) else {
+    return Ok(ANDROID_PERMISSION_REQUEST_DEFAULT);
   };
 
-  let Ok(resource_str) = env.get_string(&resource) else {
-    return ANDROID_PERMISSION_REQUEST_DEFAULT;
+  let Ok(resource_str) = resource.try_to_string(env) else {
+    return Ok(ANDROID_PERMISSION_REQUEST_DEFAULT);
   };
-  let resource_str = resource_str.to_string_lossy();
+  let resource_str = resource_str.as_str();
 
-  let kind = match resource_str.as_ref() {
+  let kind = match resource_str {
     "android.webkit.resource.AUDIO_CAPTURE" => PermissionKind::Microphone,
     "android.webkit.resource.VIDEO_CAPTURE" => PermissionKind::Camera,
     "android.webkit.resource.PROTECTED_MEDIA_ID" => PermissionKind::MediaKeySystemAccess,
@@ -550,11 +607,11 @@ pub unsafe fn onPermissionRequestNative(
     _ => PermissionKind::Other,
   };
 
-  match (handler.handler)(kind) {
+  Ok(match (handler.handler)(kind) {
     PermissionResponse::Default => ANDROID_PERMISSION_REQUEST_DEFAULT,
     PermissionResponse::Allow => ANDROID_PERMISSION_REQUEST_ALLOW,
     PermissionResponse::Deny => ANDROID_PERMISSION_REQUEST_DENY,
-  }
+  })
 }
 
 /// Returns true to deny geolocation.
@@ -562,23 +619,21 @@ pub unsafe fn onPermissionRequestNative(
 /// Returns false to let Kotlin continue with Android's normal runtime permission flow.
 #[allow(non_snake_case)]
 pub unsafe fn onGeolocationPermissionRequestNative(
-  mut env: JNIEnv,
+  env: &mut Env<'_>,
   _: JClass,
   webview_id: JString,
   _origin: JString,
-) -> jboolean {
-  let Ok(webview_id) = env.get_string(&webview_id) else {
-    return false.into();
+) -> JniResult<jboolean> {
+  let Ok(webview_id) = webview_id.try_to_string(env) else {
+    return Ok(false);
   };
-  let webview_id = webview_id.to_str().ok().unwrap_or_default();
   let permission_handlers = PERMISSION_HANDLER.lock().unwrap();
-  let Some(handler) = permission_handlers.get(webview_id) else {
-    return false.into();
+  let Some(handler) = permission_handlers.get(webview_id.as_str()) else {
+    return Ok(false);
   };
 
-  matches!(
+  Ok(matches!(
     (handler.handler)(PermissionKind::Geolocation),
     PermissionResponse::Deny
-  )
-  .into()
+  ))
 }
