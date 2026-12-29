@@ -298,7 +298,7 @@ pub unsafe fn onFirstActivityCreateWry(env: &mut Env<'_>, _: JClass) -> JniResul
   looper
     .add_fd_with_callback(MAIN_PIPE[0].as_fd(), FdEvent::INPUT, move |fd, _event| {
       let mut buf = [0u8];
-      if libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len())
+      if unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len()) }
         == buf.len() as libc::ssize_t
       {
         // unregister itself on errors
